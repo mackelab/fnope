@@ -434,7 +434,6 @@ def run_sbc_save_results(
         theta,
         x,
         posterior_samples,
-        posterior=None,
         reduce_fns=reduce_fns,
     )
 

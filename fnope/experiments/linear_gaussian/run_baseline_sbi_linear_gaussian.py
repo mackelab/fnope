@@ -3,7 +3,7 @@ import numpy as np
 import hydra
 import pickle
 from omegaconf import DictConfig, OmegaConf
-from sbi.neural_nets import posterior_nn,flowmatching_nn
+from sbi.neural_nets import posterior_nn,posterior_flow_nn
 from sbi.inference import SNPE,FMPE
 from sbi.neural_nets.embedding_nets import FCEmbedding, CNNEmbedding
 from fnope.experiments.baseline_sbi_utils import perform_rfft_and_process
@@ -196,8 +196,7 @@ def run_baseline(cfg: DictConfig):
 
         elif cfg.model_config.method.lower() =="fmpe":
 
-            #Need to do z-scoring outside of sbi as the sbi implementation z-scoring for fmpe is currently broken
-            # See https://github.com/sbi-dev/sbi/pull/1544
+            # `posterior_flow_nn` recommends to do manual z-scoring for theta.
             if cfg.model_config.data_representation.lower() == "fourier":
                 standardizing_net = FiniteStandardizing(theta)
                 theta = standardizing_net.standardize(theta)
@@ -209,18 +208,15 @@ def run_baseline(cfg: DictConfig):
 
             
 
-            net_builder = flowmatching_nn(
+            net_builder = posterior_flow_nn(
                 model=cfg.model_config.model_type,
                 num_blocks=cfg.model_config.num_blocks,
                 num_layers=cfg.model_config.num_layers,
                 hidden_features=cfg.model_config.hidden_features,
                 num_frequencies=cfg.model_config.num_freqs,
                 embedding_net=embedding_net,
-                z_scoring_theta="none", # See https://github.com/sbi-dev/sbi/pull/1544
+                z_scoring_theta="none", # `posterior_flow_nn` recommends to do manual z-scoring for theta.
                 z_scoring_x="structured",
-
-                # z_score_theta=z_scoring,
-                # z_score_x=z_scoring,
             )
 
             inference = FMPE(prior=None, density_estimator=net_builder, device=device)
