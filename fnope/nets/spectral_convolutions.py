@@ -4,6 +4,20 @@ from fnope.nets.spectral_transforms import FFT1D, VFT1D, FFT2D, VFT2D
 from torch import Tensor
 from typing import Union
 
+class ComplexConv1d(nn.Module):
+    def __init__(self, in_channels, out_channels, kernel_size, **kwargs):
+        super().__init__()
+        # Real and imaginary parts for weights
+        self.conv_r = nn.Conv1d(in_channels, out_channels, kernel_size, **kwargs)
+        self.conv_i = nn.Conv1d(in_channels, out_channels, kernel_size, **kwargs)
+
+    def forward(self, x):
+        # x is complex: x.real and x.imag
+        real = self.conv_r(x.real) - self.conv_i(x.imag)
+        imag = self.conv_r(x.imag) + self.conv_i(x.real)
+        
+        return torch.complex(real, imag)
+
 class SpectralConv1d_DSE(nn.Module):
     """
     A 1D spectral convolutional layer using the Fourier transform.
@@ -60,10 +74,11 @@ class SpectralConv1d_DSE(nn.Module):
             The real part of the transformed output tensor
             with shape (batch, points, out_channels).
         """
-        # Compute Fourier coefficients
-
+        
+        # Compute Fourier coefficients  
         x_ft = transform.forward(x, norm=norm)
         out_ft = self.compl_mul1d(x_ft, self.weights)
+        
         # Return to physical space
         x = transform.inverse(out_ft, norm=norm)
 
@@ -88,17 +103,29 @@ class SpectralConv1d_DSE_FixedContext(nn.Module):
             at most floor(N/2) + 1.
     """
 
-    def __init__(self, in_channels: int, ctx_channels: int, out_channels: int, modes: int):
+    def __init__(self, in_channels: int, ctx_channels: int, out_channels: int, modes: int, ctx_modes: int):
         super().__init__()
 
         self.in_channels = in_channels
         self.ctx_channels = ctx_channels
         self.out_channels = out_channels
         self.modes = modes # for equally spaced data, all Fourier modes must be passed 
+        self.ctx_modes = ctx_modes
         self.scale = (1 / (in_channels * out_channels))
+        
+        self.ctx_modes_to_modes = ComplexConv1d(self.ctx_modes, self.modes, kernel_size=1)
+        
+        #self.weights = nn.Parameter(
+            #self.scale
+            #* torch.rand(in_channels + ctx_channels, self.modes, out_channels, dtype=torch.cfloat)
+        #)
         self.weights = nn.Parameter(
             self.scale
-            * torch.rand(in_channels + ctx_channels, self.modes, out_channels, dtype=torch.cfloat)
+            * torch.rand(in_channels, self.modes, out_channels, dtype=torch.cfloat)
+        )
+        self.ctx_weights = nn.Parameter(
+            self.scale
+            * torch.rand(ctx_channels, self.ctx_modes, out_channels, dtype=torch.cfloat)
         )
 
     def compl_mul1d(self, input: Tensor, ctx: Tensor, weights: Tensor) -> Tensor:
@@ -107,7 +134,7 @@ class SpectralConv1d_DSE_FixedContext(nn.Module):
 
         Args:
             input: Input tensor of shape (batch, modes, in_channels).
-            ctx: Context tensor of shape (batch, modes, ctx_channels).
+            ctx: Context tensor of shape (batch, ctx_modes, ctx_channels).
             weights: Weight tensor of shape (in_channels, modes, out_channels).
 
         Returns:
@@ -117,7 +144,20 @@ class SpectralConv1d_DSE_FixedContext(nn.Module):
         input = torch.cat((input, ctx), dim=2)
         return torch.einsum("bmi,imo->bmo", input, weights)
 
-    def forward(self, x: Tensor, ctx: Tensor, transform: Union[FFT1D,VFT1D], ctx_transform: Union[FFT1D,VFT1D],norm="ortho") -> Tensor:
+    def simple_compl_mul1d(self, input: Tensor, weights: Tensor) -> Tensor:
+        """
+        Performs complex multiplication in the Fourier domain.
+
+        Args:
+            input: Input tensor of shape (batch, modes, in_channels).
+            weights: Weight tensor of shape (in_channels, modes, out_channels).
+
+        Returns:
+            torch.Tensor: Output tensor of shape (batch, modes, out_channels).
+        """
+        return torch.einsum("bmi,imo->bmo", input, weights)
+
+    def forward(self, x: Tensor, ctx: Tensor, transform: Union[FFT1D,VFT1D], ctx_transform: Union[FFT1D,VFT1D], norm="ortho") -> Tensor:
         """
         Forward pass of the spectral convolution layer.
 
@@ -135,16 +175,20 @@ class SpectralConv1d_DSE_FixedContext(nn.Module):
 
         x_ft = transform.forward(x, norm=norm)
         ctx_ft = ctx_transform.forward(ctx, norm=norm)
-        out_ft = self.compl_mul1d(x_ft, ctx_ft, self.weights)
+        #out_ft = self.compl_mul1d(x_ft, ctx_ft, self.weights)
+        out_x_ft = self.simple_compl_mul1d(x_ft, self.weights)
+        out_ctx_ft = self.simple_compl_mul1d(ctx_ft, self.ctx_weights)
+
+        # Project number of ctx_modes to number of modes 
+        out_ctx_ft = self.ctx_modes_to_modes(out_ctx_ft)
+
+        # Add together spectral decomposition of x and context
+        out_ft = out_x_ft + out_ctx_ft 
 
         # Return to physical space
         x = transform.inverse(out_ft, norm=norm)
 
- 
-
         return x.real # output from irfft should be real anyway, this is only required for non-equispaced approach
-
-
 
 class SpectralConv2d_DSE(nn.Module):
     """

@@ -28,14 +28,14 @@ class FNO1DBlock_DSE(nn.Module):
         self.conditional_info_channels = conditional_info_channels
 
         # Initialize spectral convolutional layer
-        self.specConv_layer = SpectralConv1d_DSE(self.in_channels, self.out_channels, self.modes)
+        self.specConv_layer = SpectralConv1d_DSE(in_channels=self.in_channels, out_channels=self.out_channels, modes=self.modes)
 
         # Initialize convolutional layer in physical domain
         self.w_layer = nn.Conv1d(self.in_channels, self.out_channels, 1)
 
         # Optional: Initialize layer for incorporating time embedding
         if time_embedding_channels is not None:
-            self.temb_proj = nn.Linear(time_embedding_channels, out_channels)
+            self.temb_proj = nn.Linear(time_embedding_channels, out_channels) # SHOULD THIS BE (TIME_CHANNELS, IN_CHANNELS) INSTEAD?
         # Optional: Initialize layer for incorporating position embedding
         if pos_embedding_channels is not None:
             self.pos_proj = nn.Linear(pos_embedding_channels, out_channels)
@@ -44,7 +44,9 @@ class FNO1DBlock_DSE(nn.Module):
             self.conditional_info_proj = nn.Linear(conditional_info_channels, out_channels)
 
     def forward(self, x, time_embedding = None, pos_embedding = None, transform = None, conditional_info = None): # x should have shape (batch, n_points, channels)
-        x_skip = x
+        
+        x_skip = x # COULD THIS CAUSE PROBLEMS IN CASE X_SKIP AND X POINT TO SAME OBJECT?
+       
         if time_embedding is not None: 
             v = self.temb_proj(self.act(time_embedding)).unsqueeze(1)
             x += v
@@ -54,7 +56,8 @@ class FNO1DBlock_DSE(nn.Module):
         if conditional_info is not None:
             c = self.conditional_info_proj(self.act(conditional_info)).unsqueeze(1)
             x += c
-        x1 = self.specConv_layer(x, transform)
+            
+        x1 = self.specConv_layer(x=x, transform=transform)
         
         x2 = self.w_layer(x_skip.permute(0, 2, 1))
         x = x1 + x2.permute(0, 2, 1)
@@ -70,6 +73,7 @@ class FNO1DBlock_DSE_FixedContext(nn.Module):
             ctx_channels: int,
             out_channels: int,
             modes: int,
+            ctx_modes: int, 
             act=nn.GELU(),
             time_embedding_channels: Optional[int] = None,
             pos_embedding_channels: Optional[int] = None,
@@ -79,6 +83,7 @@ class FNO1DBlock_DSE_FixedContext(nn.Module):
         super().__init__()
 
         self.modes = modes
+        self.ctx_modes = ctx_modes
         self.in_channels = in_channels
         self.ctx_channels = ctx_channels
         self.out_channels = out_channels 
@@ -91,35 +96,38 @@ class FNO1DBlock_DSE_FixedContext(nn.Module):
         self.specConv_layer = SpectralConv1d_DSE_FixedContext(in_channels=self.in_channels,
                                                               ctx_channels=self.ctx_channels,
                                                               out_channels= self.out_channels,
-                                                              modes=  self.modes)
+                                                              modes=self.modes,
+                                                              ctx_modes=self.ctx_modes)
 
         # Initialize convolutional layer in physical domain
         self.w_layer = nn.Conv1d(self.in_channels, self.out_channels, 1)
 
         # Optional: Initialize layer for incorporating time embedding
         if time_embedding_channels is not None:
-            self.temb_proj = nn.Linear(time_embedding_channels, out_channels)
+            self.temb_proj = nn.Linear(time_embedding_channels, out_channels) # SEE COMMENT FROM CLASS ABOVE 
         # Optional: Initialize layer for incorporating position embedding
         if pos_embedding_channels is not None:
             self.pos_proj = nn.Linear(pos_embedding_channels, out_channels)
         # Optional: Initialize layer for incorporating conditional information
         if conditional_info_channels is not None:
             self.conditional_info_proj = nn.Linear(conditional_info_channels, out_channels)
-
         
 
-    def forward(self, x, ctx, time_embedding = None, pos_embedding = None, transform = None, ctx_transform=None , conditional_info = None): # x should have shape (batch, n_points, channels)
-        x_skip = x
+    def forward(self, x, ctx, time_embedding = None, pos_embedding = None, transform = None, ctx_transform = None , conditional_info = None): # x should have shape (batch, n_points, channels)
+        
+        x_skip = x # SEE COMMENT FROM CLASS ABOVE
+        
         if time_embedding is not None: 
             v = self.temb_proj(self.act(time_embedding)).unsqueeze(1)
-            x += v
+            x += v 
         if pos_embedding is not None:
             p = self.pos_proj(self.act(pos_embedding))
             x += p
         if conditional_info is not None:
             c = self.conditional_info_proj(self.act(conditional_info)).unsqueeze(1)
             x += c
-        x1 = self.specConv_layer(x, ctx, transform, ctx_transform)
+        
+        x1 = self.specConv_layer(x=x, ctx=ctx, transform=transform, ctx_transform=ctx_transform)
         
         x2 = self.w_layer(x_skip.permute(0, 2, 1))
         x = x1 + x2.permute(0, 2, 1)

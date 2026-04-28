@@ -21,12 +21,14 @@ class FFT1D(SpectralTransform):
     def __init__(
         self,
         modes: int,
+        signal_length: int, 
         device: Optional[Union[str, torch.device]] = "cpu"
     ):
         super().__init__(modes, device)
         
         self.modes = modes
         self.device= device
+        self.signal_length = signal_length
 
 
     def forward(self, x: Tensor, norm: str = 'ortho') -> Tensor:
@@ -34,14 +36,17 @@ class FFT1D(SpectralTransform):
         Args:
             data: Input data with shape (batch_size, n_points, conv_channel)
         """
-
-        x_ft = torch.fft.rfft(x, dim=1, norm=norm)
+        
+        x_ft = torch.fft.rfft(x, dim=1, n=self.signal_length, norm=norm)
         n_points = x.shape[1]
-        self.n_points = n_points #save number of points for inverse transform
+        self.n_points = n_points # save number of points for inverse transform
 
-        n_modes = np.floor(n_points).astype(int) + 1
+        #n_modes = np.floor(n_points).astype(int) + 1
+        n_modes = np.floor(self.signal_length/2).astype(int) + 1
         out_ft = torch.zeros(x.shape[0], n_modes, x.shape[2], device=x_ft.device, dtype = torch.cfloat) 
+        #out_ft = x_ft[:, :self.modes, :]
         out_ft = x_ft[:, :self.modes, :]
+        
         return out_ft
     
 
@@ -50,10 +55,10 @@ class FFT1D(SpectralTransform):
         Args:
             data: Input data with shape (batch_size, n_modes, conv_channel)
         """
-        
-        n_points = self.n_points
 
-        x = torch.fft.irfft(x, n=n_points, dim=1, norm=norm)
+
+        x = torch.fft.irfft(x, n=self.n_points, dim=1, norm=norm)
+        #x = torch.fft.irfft(x, n=self.signal_length, dim=1, norm=norm)
 
         return x
 
@@ -89,10 +94,12 @@ class VFT1D(SpectralTransform):
         device: Optional[Union[str, torch.device]] = "cpu"
     ):
         super().__init__(modes, device)
+        
         self.number_points = n_points
         self.batch_size = batch_size
         self.modes = modes
         self.device= point_positions.device if point_positions is not None else device
+        
         with torch.no_grad():
             if point_positions is not None:
                 new_times = point_positions[:, None, :].to(self.device)
@@ -176,7 +183,7 @@ class FFT2D(SpectralTransform):
 
 
         nx_modes,ny_modes = self.nx_points, np.floor(self.ny_points).astype(int) + 1
-        out_ft = torch.zeros(x.shape[0], x.shape[1], nx_modes,ny_modes, device=x.device, dtype = torch.cfloat) 
+        out_ft = torch.zeros(x.shape[0], x.shape[1], nx_modes, ny_modes, device=x.device, dtype = torch.cfloat) 
         out_ft = x_ft[:, :, :self.modes, :self.modes]
         return out_ft
     

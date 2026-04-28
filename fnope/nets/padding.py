@@ -19,7 +19,7 @@ def get_padding(type="zero", pad_length=0):
     
 
 #Currently never used as we don't use padding for nonuniform discretizations.
-def pad_point_positions(positions:torch.Tensor,pad_length:int):
+def pad_point_positions(positions:torch.Tensor, pad_length:int):
     """
     Extrapolate the domain from [0,1] to [-extend,1+extend]
 

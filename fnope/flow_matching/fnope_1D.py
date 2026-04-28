@@ -17,11 +17,12 @@ import zuko
 from zuko.distributions import DiagNormal, NormalizingFlow, Joint
 from zuko.transforms import FreeFormJacobianTransform
 
-
-
 class Velocity_Unified1D(nn.Module):
     def __init__(self,
                 modes: int,
+                ctx_modes: int,
+                max_x_length: int, 
+                max_ctx_length: int,
                 in_channels: int,
                 conv_channels: int,
                 ctx_in_channels: int,
@@ -31,13 +32,16 @@ class Velocity_Unified1D(nn.Module):
                 position_embedding_channels: Optional[int] = 8,
                 num_layers: int = 5,
                 act = nn.GELU(),
-                padding = {"type":"reflect","pad_length":20},
+                padding = {"type":"reflect", "pad_length":20},
                 always_equispaced = False,
                 **kwargs):
         
         super().__init__()
 
         self.modes = modes
+        self.ctx_modes = ctx_modes
+        self.max_x_length = max_x_length
+        self.max_ctx_length = max_ctx_length
         self.in_channels = in_channels
         self.conv_channels = conv_channels # if conv channels comes as a list, the number of entries must be same as num_layer --> add error message
         self.ctx_in_channels = ctx_in_channels
@@ -48,24 +52,22 @@ class Velocity_Unified1D(nn.Module):
         self.always_equispaced = always_equispaced
         self.act = act
 
-        self.time_embedding_net = TimestepEmbedding(modes, hidden_dim=64, output_dim = time_embedding_channels)
+        self.time_embedding_net = TimestepEmbedding(max(modes, ctx_modes), hidden_dim=64, output_dim=time_embedding_channels)
+        #self.ctx_time_embedding_net = TimestepEmbedding(ctx_modes, hidden_dim=64, output_dim=time_embedding_channels)
 
         if self.position_embedding_channels is not None:
-            self.position_embedding_net = PositionEmbedding(domain_dim=1,hidden_dim=64, output_dim=position_embedding_channels, act=act)
-            self.ctx_position_embedding_net = PositionEmbedding(domain_dim=1,hidden_dim=64, output_dim=position_embedding_channels, act=act)
-
-
+            self.position_embedding_net = PositionEmbedding(domain_dim=1, hidden_dim=64, output_dim=position_embedding_channels, act=act)
+            self.ctx_position_embedding_net = PositionEmbedding(domain_dim=1, hidden_dim=64, output_dim=position_embedding_channels, act=act)
 
         self.padding = get_padding(**padding)
 
-
-
-        self.x_input_layer = nn.Conv1d(self.in_channels,self.conv_channels,1)
-        self.ctx_input_layer = nn.Conv1d(self.ctx_in_channels,self.ctx_embedding_channels,1)
-        #Make the ctx processing layer a bit more flexible by adding one FNO block with itself
+        self.x_input_layer = nn.Conv1d(self.in_channels, self.conv_channels, 1)
+        self.ctx_input_layer = nn.Conv1d(self.ctx_in_channels, self.ctx_embedding_channels, 1)
+        
+        # Make the ctx processing layer a bit more flexible by adding one FNO block with itself
         self.ctx_self_block = FNO1DBlock_DSE(in_channels=self.ctx_embedding_channels,
                                              out_channels=self.ctx_embedding_channels,
-                                             modes=self.modes,
+                                             modes=self.ctx_modes,
                                              act=act,
                                              time_embedding_channels=self.time_embedding_channels,
                                              pos_embedding_channels=self.position_embedding_channels,
@@ -77,12 +79,13 @@ class Velocity_Unified1D(nn.Module):
         for _ in range(num_layers):
             self.blocks.append(FNO1DBlock_DSE_FixedContext(in_channels=self.conv_channels,
                                                            ctx_channels=self.ctx_embedding_channels, 
-                                                           out_channels = self.conv_channels,
-                                                           modes = self.modes, 
+                                                           out_channels=self.conv_channels,
+                                                           modes=self.modes,
+                                                           ctx_modes=self.ctx_modes,
                                                            act=act,
-                                                           time_embedding_channels = self.time_embedding_channels,
-                                                           pos_embedding_channels = self.position_embedding_channels,
-                                                           conditional_info_channels = self.ctx_embedding_channels,
+                                                           time_embedding_channels=self.time_embedding_channels,
+                                                           pos_embedding_channels=self.position_embedding_channels,
+                                                           conditional_info_channels=self.ctx_embedding_channels, # THIS IS POSITIONAL EMBEDDING OF CTX; NAMING CONFUSING? 
                                                            )
                                                )
             
@@ -119,7 +122,7 @@ class Velocity_Unified1D(nn.Module):
         # Initialize output layer to reduce number of convolutional channels to dimension of input channels
         self.f_last = nn.Conv1d(self.conv_channels, self.in_channels, 1)
 
-    def get_trafo(self, batch_size:int,point_positions:Tensor, which:str ="x") -> SpectralTransform:
+    def get_trafo(self, batch_size:int, point_positions:Tensor, which:str = "x") -> SpectralTransform:
         """
         Return saved transformation for a given set of positions or construct a new one 
         and save it.
@@ -136,19 +139,22 @@ class Velocity_Unified1D(nn.Module):
 
         else:
             self._batch_size = batch_size
-            trafo = VFT1D(batch_size, point_positions.shape[-1], self.modes, point_positions,device=point_positions.device)
+            #trafo = VFT1D(batch_size, point_positions.shape[-1], self.modes, point_positions,device=point_positions.device)
             if which == "x":
+                trafo = VFT1D(batch_size, point_positions.shape[-1], self.modes, point_positions, device=point_positions.device)
                 self._positions = point_positions
                 self._trafo = trafo
             else:
+                trafo = VFT1D(batch_size, point_positions.shape[-1], self.ctx_modes, point_positions, device=point_positions.device)
                 self._ctx_positions = point_positions
                 self._ctx_trafo = trafo
+            
             return trafo       
         
     def process_points(self,
                     x: Tensor, 
                     point_positions: Optional[Tensor],
-                    which:str ="x") -> Tuple[Tensor, SpectralTransform]:
+                    which: str = "x") -> Tuple[Tensor, SpectralTransform]:
         """
         Broadcasts the input and positions to the right shapes, and returns the transform
         for these point positions.
@@ -159,39 +165,48 @@ class Velocity_Unified1D(nn.Module):
         which: "x" or "ctx", to indicate which input is being processed.
         """
 
-
         x_n_points = x.shape[-1]
         batch_size = x.shape[0]
+        
         if point_positions is None:
-            trafo = FFT1D(modes = self.modes, device = x.device)
+            if which == 'x':
+                trafo = FFT1D(modes=self.modes, signal_length=self.max_x_length, device=x.device)
+            else:
+                trafo = FFT1D(modes=self.ctx_modes, signal_length=self.max_ctx_length, device=x.device)
+            
             point_positions = torch.linspace(0, 1, x_n_points, device=x.device).unsqueeze(0).expand(batch_size, -1)
+            
         else:
             assert point_positions.ndim == 1 or point_positions.ndim == 2, \
                 f"point_positions must have shape (batch_size, n_points) or (n_points). Got {point_positions.shape}."
+            
             n_points = point_positions.shape[-1]
+            
             assert x_n_points == n_points, \
                 f"Number of points in x and positions must be equal. x has {x_n_points} points, point_positions has {n_points} points."
-            #if point positions are fixed across batch, we repeat them
-            if point_positions.ndim ==1: 
+           
+            # If point positions are fixed across batch, we repeat them
+            if point_positions.ndim == 1: 
                 point_positions = point_positions.unsqueeze(0).expand(batch_size, -1) # (batch_size, n_points)
             elif point_positions.shape[0] == 1: # if point positions are fixed across batch, we repeat them
                 point_positions = point_positions.expand(batch_size, -1) # (batch_size, n_points)
 
             if self.padding is not None:
-                x, point_positions = self.padding(x, point_positions)
+                x, point_positions = self.padding(x, point_positions) ## SHOULD THIS LINE BE HERE AS WE DO NOT DO PADDING FOR THE VFT? SHOULD THIS BE IN FFT1D PART ABOVE INSTEAD OR BE INDENT LESS?
 
             assert isinstance(point_positions, Tensor)
-            trafo = self.get_trafo(batch_size, point_positions, which = which)
+            
+            trafo = self.get_trafo(batch_size, point_positions, which=which)
 
         return point_positions, trafo
 
     def forward(self,
-                x:Tensor,
-                ctx:Tensor,
-                t:Tensor,
-                x_finite:Optional[Tensor] = None,
-                point_positions:Optional[Tensor]=None,
-                ctx_point_positions:Optional[Tensor] = None,
+                x: Tensor,
+                ctx: Tensor,
+                t: Tensor,
+                x_finite: Optional[Tensor] = None,
+                point_positions: Optional[Tensor] = None,
+                ctx_point_positions: Optional[Tensor] = None,
                 )-> Union[Tensor, Tuple[Tensor, Tensor]]:
         
         """
@@ -210,29 +225,35 @@ class Velocity_Unified1D(nn.Module):
         # x_finite has shape (batch, finite_dim)
         # point_positions has shape (batch_size, n_points) or (n_points)
         # ctx_point_positions has shape (batch_size, nctx_points) or (nctx_points)
-        _point_positions, trafo = self.process_points(x, point_positions,which="x")
-        if ctx_point_positions is None:
-            ctx_point_positions = _point_positions
-            ctx_trafo = trafo
-        else:
-            ctx_point_positions, ctx_trafo = self.process_points(ctx, ctx_point_positions,which="ctx")
+
+        _point_positions, trafo = self.process_points(x, point_positions, which="x")
+        
+        #if ctx_point_positions is None:
+            #ctx_point_positions = _point_positions
+            #ctx_trafo = trafo
+        #else:
+            #ctx_point_positions, ctx_trafo = self.process_points(ctx, ctx_point_positions, which="ctx")
+
+        ctx_point_positions, ctx_trafo = self.process_points(ctx, ctx_point_positions, which="ctx")
+        
         point_positions = _point_positions
         t_embedding = self.time_embedding_net(t) # (batch_size, time_embedding_channels)
-        p_embedding = self.position_embedding_net(point_positions) if self.position_embedding_channels is not None else None# (batch_size, n_points, position_embedding_channels)
+        p_embedding = self.position_embedding_net(point_positions) if self.position_embedding_channels is not None else None # (batch_size, n_points, position_embedding_channels)
         p_ctx_embedding = self.ctx_position_embedding_net(ctx_point_positions) if self.position_embedding_channels is not None else None # (batch_size, nctx_points, position_embedding_channels)
 
-
         if self.padding is not None: 
-            x = self.padding(x)
+            x = self.padding(x) # DOES THIS DOUBLE WITH PADDING LINE IN PROCESSING POINTS? 
             ctx = self.padding(ctx)
+            
         x = self.x_input_layer(x)
         x = x.permute(0, 2, 1) # (batch_size, n_points, n_channels)
         ctx = self.ctx_input_layer(ctx)
         ctx = ctx.permute(0, 2, 1) # (batch_size, nctx_points, n_channels)
         ctx = self.ctx_self_block(ctx, t_embedding, p_ctx_embedding, transform=ctx_trafo)
         x_finite_embedding = self.x_finite_embedding_net(x_finite) if x_finite is not None else None
+        
         for block in self.blocks:
-            x = block(x, ctx, t_embedding,  p_embedding, trafo, ctx_trafo, x_finite_embedding)
+            x = block(x, ctx, t_embedding,  p_embedding, trafo, ctx_trafo, x_finite_embedding) # CHECK IF T AND P EMBEDDING OF CTX ARE NEEDED HERE
         
         if x_finite is not None:
 
@@ -240,9 +261,10 @@ class Velocity_Unified1D(nn.Module):
             # to make velocity prediction for x_finite.
             if p_embedding is not None and self.final_pos_proj is not None:
                 final_p_embedding = self.final_pos_proj(self.act(p_embedding))
-                x_spectral = torch.view_as_real(trafo.forward(x+ final_p_embedding)) #(batch_size, modes, conv_channels,2)
+                x_spectral = torch.view_as_real(trafo.forward(x+ final_p_embedding)) # (batch_size, modes, conv_channels,2)
             else:
-                x_spectral = torch.view_as_real(trafo.forward(x)) #(batch_size, modes, conv_channels,2)
+                x_spectral = torch.view_as_real(trafo.forward(x)) # (batch_size, modes, conv_channels,2)
+            
             x_spectral = x_spectral.permute(0, 2 , 1, 3) # (batch_size, conv_channels, modes, 2)
             x_spectral = x_spectral.reshape(x_spectral.shape[0],  self.conv_channels, 2 * self.modes) # (batch_size, conv_channels, modes*2)
 
@@ -250,13 +272,15 @@ class Velocity_Unified1D(nn.Module):
                 final_p_ctx_embedding = self.final_ctx_pos_proj(self.act(p_ctx_embedding))
                 ctx_spectral = torch.view_as_real(ctx_trafo.forward(ctx + final_p_ctx_embedding))
             else:
-                ctx_spectral = torch.view_as_real(ctx_trafo.forward(ctx))#(batch_size, modes, ctx_embedding_channels,2)
+                ctx_spectral = torch.view_as_real(ctx_trafo.forward(ctx)) # (batch_size, modes, ctx_embedding_channels,2)
+            
             ctx_spectral = ctx_spectral.permute(0, 2 , 1, 3) # (batch_size, conv_channels, modes, 2)
             ctx_spectral = ctx_spectral.reshape(ctx_spectral.shape[0],  self.ctx_embedding_channels, 2 * self.modes) # (batch_size, conv_channels, modes*2)
             x_finite_pred = self.finite_net(x_finite, x_spectral,ctx_spectral, t_embedding)
         
         x = x.permute(0, 2, 1) # (batch_size, conv_channels, n_points)
         x = self.f_last(x)
+        
         if self.padding is not None:
             x, point_positions = self.padding.unpad(x, point_positions)
 
@@ -268,20 +292,22 @@ class Velocity_Unified1D(nn.Module):
 class FNOPE_1D(nn.Module):
     def __init__(
         self,
-        x: Tensor,
+        x: Tensor, # pass batch extending over maximum domain here 
         ctx: Tensor,
-        simulation_grid: Optional[Tensor] = None,
+        point_positions: Optional[Tensor] = None,
+        ctx_point_positions: Optional[Tensor] = None,
         x_finite: Optional[Tensor] = None,
         modes: int = 32,
+        ctx_modes: int = 32,
         conv_channels: int = 16,
         ctx_embedding_channels: int = 16,
         time_embedding_channels: int = 8,
         position_embedding_channels: Optional[int] = 8,
-        num_layers:int =5,
-        act=nn.GELU(),
-        base_dist="gp",
+        num_layers: int = 5,
+        act = nn.GELU(),
+        base_dist = "gp",
         noise_scale = 1e-5,
-        padding = {"type":"reflect","pad_length":20},
+        padding = {"type": "none", "pad_length": 20},
         training_point_noise = {"jitter": 1e-3, "target_gridsize": 256},
         always_equispaced: bool = False,
         always_match_x_theta: bool = False,
@@ -295,7 +321,8 @@ class FNOPE_1D(nn.Module):
         ctx: Tensor of shape (batch_size, ctx_in_channels, nctx_points)
         simulation_grid: Tensor of shape (n_points). If None, we assume an equispaced grid on the full domain. Used for standardization.
         x_finite: Optional tensor of shape (batch_size, finite_dim)
-        modes: Number of spectral modes to use for the FNO blocks
+        modes: Number of spectral modes to use for x in the FNO blocks
+        ctx_modes: Number of spectral modes to use for context in the FNO blocks
         conv_channels: Number of convolutional channels to use for the FNO blocks
         ctx_embedding_channels: Number of channels to use for the context embedding
         time_embedding_channels: Number of channels to use for the time embedding
@@ -313,11 +340,16 @@ class FNOPE_1D(nn.Module):
         """
         
         super().__init__()
-        self.modes = modes
-        self.in_channels, self.nx_points, self.x_standardizing_net = self._read_continuous_input(x, simulation_grid=simulation_grid, standardize=True)
-        self.ctx_in_channels, self.nctx_points,self.ctx_standardizing_net = self._read_continuous_input(ctx, simulation_grid=simulation_grid, standardize=True)
-        self.x_finite_dim, self.x_finite_standardizing_net = self._read_finite_input(x_finite, standardize=True)
         
+        self.modes = modes
+        self.ctx_modes = ctx_modes
+        self.in_channels, self.nx_points, self.x_standardizing_net = self._read_continuous_input(x, modes=self.modes, simulation_grid=point_positions, standardize=True)
+        self.ctx_in_channels, self.nctx_points, self.ctx_standardizing_net = self._read_continuous_input(ctx, modes=self.ctx_modes, simulation_grid=ctx_point_positions, standardize=True)
+        
+        #self.in_channels, self.nx_points, self.x_standardizing_net = self._read_continuous_input(x, modes=self.modes, standardize=True)
+        #self.ctx_in_channels, self.nctx_points, self.ctx_standardizing_net = self._read_continuous_input(ctx, modes=self.ctx_modes, standardize=True) #SAME SIMULATION GRID AS FOR X?
+        
+        self.x_finite_dim, self.x_finite_standardizing_net = self._read_finite_input(x_finite, standardize=True)
         
         self.conv_channels = conv_channels
         self.ctx_embedding_channels = ctx_embedding_channels
@@ -328,11 +360,13 @@ class FNOPE_1D(nn.Module):
         self.training_point_jitter = training_point_noise.pop("jitter", 1e-3)
         self.target_gridsize = training_point_noise.pop("target_gridsize", 256)
 
-        
+        self.noise_scale = noise_scale
+        self.always_match_x_theta = always_match_x_theta
+
         # Select base distribution
         if base_dist == "gp":
             target_freq = (self.modes//2+1)/4.0
-            self.base_dist = FrequencyThresholdedGaussianProcess(target_freq, self.in_channels,self.nx_points)
+            self.base_dist = FrequencyThresholdedGaussianProcess(target_freq, self.in_channels, self.nx_points)
         elif base_dist == "wn":
             if x.ndim == 3:
                 n_points = x.shape[-1]
@@ -340,7 +374,7 @@ class FNOPE_1D(nn.Module):
                 n_points = x.shape[-2] * x.shape[-1]
             else:
                 raise ValueError("x must be three- or four-dimensional.")
-            self.base_dist = WhiteNoise(self.in_channels, n_points)
+            self.base_dist = WhiteNoise(self.in_channels, self.nx_points)
         else:
             raise NotImplementedError(f"Base distribution {base_dist} not implemented.")
         
@@ -353,27 +387,28 @@ class FNOPE_1D(nn.Module):
         else:
             if padding is not None and padding["type"].lower() != "none":
                 warn("Padding is not supported for non-equispaced points. Ignoring padding.")
-                padding = {"type":"none","pad_length":0} # no padding for non-equispaced points
-        self.always_match_x_theta = always_match_x_theta
+                padding = {"type":"none", "pad_length":0} # no padding for non-equispaced points
+        
+            
         
         self.vel_net = Velocity_Unified1D(modes=self.modes,
-                                        in_channels=self.in_channels,
-                                        conv_channels=self.conv_channels,
-                                        ctx_in_channels=self.ctx_in_channels,
-                                        x_finite_dim=self.x_finite_dim,
-                                        ctx_embedding_channels=self.ctx_embedding_channels,
-                                        time_embedding_channels=self.time_embedding_channels,
-                                        position_embedding_channels=self.position_embedding_channels,   
-                                        num_layers=self.num_layers,
-                                        always_equispaced=self.always_equispaced,
-                                        padding=padding,
-                                        act=act)
-        
-        
-        self.noise_scale = noise_scale
+                                          ctx_modes=self.ctx_modes,
+                                          max_x_length=self.nx_points,
+                                          max_ctx_length=self.nctx_points,
+                                          in_channels=self.in_channels,
+                                          conv_channels=self.conv_channels,
+                                          ctx_in_channels=self.ctx_in_channels,
+                                          x_finite_dim=self.x_finite_dim,
+                                          ctx_embedding_channels=self.ctx_embedding_channels,
+                                          time_embedding_channels=self.time_embedding_channels,
+                                          position_embedding_channels=self.position_embedding_channels,   
+                                          num_layers=self.num_layers,
+                                          always_equispaced=self.always_equispaced,
+                                          padding=padding,
+                                          act=act)
 
     
-    def _read_continuous_input(self,input:Tensor, simulation_grid:Optional[Tensor]=None, standardize:bool = True):
+    def _read_continuous_input(self, input: Tensor, modes: int, simulation_grid: Optional[Tensor] = None, standardize: bool = True):
         """
         Shape handling for the input tensors and returning standardizing nets
 
@@ -383,19 +418,22 @@ class FNOPE_1D(nn.Module):
         standardize: bool, whether to standardize the input or not.
         """
 
-        assert input.ndim ==2 or input.ndim ==3, f"Input must be 2D or 3D tensor. Got {input.ndim}D tensor."
+        assert input.ndim == 2 or input.ndim == 3, f"Input must be 2D or 3D tensor. Got {input.ndim}D tensor."
+        
         if input.ndim == 2:
             warn("Input is 2D tensor. Adding batch dimension. Assuming input is of shape (batch, n_points) with 1 channel.")
             input = input.unsqueeze(1)
 
         in_channels, n_points = input.shape[1], input.shape[2]
+       
         if standardize:
-            standardizing_net = FilterStandardizing(input,simulation_grid,num_channels=in_channels,modes=self.modes,cutoff=False)
+            standardizing_net = FilterStandardizing(x=input, simulation_grid=simulation_grid, num_channels=in_channels, modes=modes, cutoff=False)
         else:
             standardizing_net = IdentityStandardizing()
+        
         return in_channels, n_points, standardizing_net
     
-    def _read_finite_input(self,input:Optional[Tensor], standardize:bool = True):
+    def _read_finite_input(self, input:Optional[Tensor], standardize:bool = True):
         """
         Shape handling for the finite input tensors and returning standardizing nets
 
@@ -419,12 +457,12 @@ class FNOPE_1D(nn.Module):
 
 
     def forward(self,
-                x:Tensor,
-                ctx:Tensor,
-                t:Union[Tensor,float],
-                x_finite:Optional[Tensor]=None,
-                point_positions:Optional[Tensor] = None,
-                ctx_point_positions:Optional[Tensor] = None,
+                x: Tensor,
+                ctx: Tensor,
+                t: Union[Tensor,float],
+                x_finite: Optional[Tensor] = None,
+                point_positions: Optional[Tensor] = None,
+                ctx_point_positions: Optional[Tensor] = None,
                 ):
         
         if self.always_equispaced and point_positions is not None:
@@ -459,15 +497,15 @@ class FNOPE_1D(nn.Module):
                 t = t.to(x.device)
                 t = t.expand(x.shape[0])
 
-        return self.vel_net(x=x, ctx=ctx, t=t,x_finite=x_finite, point_positions=point_positions, ctx_point_positions=ctx_point_positions)
+        return self.vel_net(x=x, ctx=ctx, t=t, x_finite=x_finite, point_positions=point_positions, ctx_point_positions=ctx_point_positions)
 
     
     def _vft_loss(self,
-                  x:Tensor,
-                  ctx:Tensor,
-                  x_finite:Optional[Tensor]=None,
-                  simulation_positions:Optional[Tensor]=None,
-                  ctx_simulation_positions:Optional[Tensor]=None,
+                  x: Tensor,
+                  ctx: Tensor,
+                  x_finite: Optional[Tensor]=None,
+                  simulation_positions: Optional[Tensor]=None,
+                  ctx_simulation_positions: Optional[Tensor]=None,
                   **kwargs):
         
         """
@@ -475,10 +513,10 @@ class FNOPE_1D(nn.Module):
         """
         # sample random times in [0,1]
         t = torch.rand(x.shape[0], device=x.device, dtype=x.dtype)
-        tf = t[..., None] #different shape broadcasting for x_finite
-        t_ = t[..., None,None]
+        tf = t[..., None] # Different shape broadcasting for x_finite
+        t_ = t[..., None, None]
 
-        # broadcast positions to correct shape
+        # Broadcast positions to correct shape
         if simulation_positions is None:
             warn("No simulation_positions provided. Assuming both `x` and `ctx` are equispaced." \
             "Using equispaced points for the simulation positions.")
@@ -491,86 +529,101 @@ class FNOPE_1D(nn.Module):
             old_ctx_positions = ctx_simulation_positions
 
 
-        #expand batch size.
+        # Expand batch size
         old_positions.unsqueeze(0)
         old_positions = old_positions.expand(x.shape[0], -1) # (batch_size, n_points)
         old_ctx_positions.unsqueeze(0)
-        old_ctx_positions = old_ctx_positions.expand(ctx.shape[0], -1) # (batch_size, n_points)
+        old_ctx_positions = old_ctx_positions.expand(ctx.shape[0], -1) # (batch_size, nctx_points)
 
-        x = self.x_standardizing_net.standardize(x,point_positions=old_positions)
-        ctx = self.ctx_standardizing_net.standardize(ctx,point_positions=old_ctx_positions)
+        x = self.x_standardizing_net.standardize(x, point_positions=old_positions)
+        ctx = self.ctx_standardizing_net.standardize(ctx, point_positions=old_ctx_positions)
         if self.x_finite_standardizing_net is not None and x_finite is not None:
             x_finite = self.x_finite_standardizing_net.standardize(x_finite)
 
         # Currently, the shapes are:
         #x (batch_size, in_channels, nsim_points)
-        #ctx (batch_size, ctx_in_channels, nsim_points)
+        #ctx (batch_size, ctx_in_channels, nctx_points)
         #x_finite (batch_size, finite_dim)
      
         with torch.no_grad():
-
+            
             position_jitter = torch.randn_like(old_positions, device=old_positions.device, dtype=old_positions.dtype) * self.training_point_jitter
-            new_positions = old_positions + position_jitter
+            new_positions = old_positions + position_jitter # IS THIS NOT USED BUT OVERWRITTEN LATER?
 
-            epsilon_positions = old_positions
+            #epsilon_positions = old_positions
+            epsilon_positions = new_positions
             epsilon = self.base_dist.sample_like(x, sampling_positions=epsilon_positions[0])
 
-
             n_points = old_positions.shape[1]
+            
             # Create a mask for each set of positions in old_positions
             batch_size = old_positions.shape[0]
             mask = torch.zeros((batch_size, n_points), dtype=torch.bool, device=old_positions.device)
-            target_gridsize = min(self.target_gridsize, n_points)
+            
+            # Choose target gridsize as signal length fraction
+            n_unmasked_points = int(self.target_gridsize * n_points)
+            target_gridsize = min(n_unmasked_points, n_points)
+            #target_gridsize = min(self.target_gridsize, n_points)
 
             indices = torch.rand(batch_size, n_points, device=old_positions.device).argsort(dim=-1)[:, :target_gridsize]
+            
             mask.scatter_(1, indices, True)
    
             # Apply the mask to select new positions
-            new_positions = old_positions[mask].view(batch_size, target_gridsize)
+            #new_positions = old_positions[mask].view(batch_size, target_gridsize)
+            selected_positions = new_positions[mask].view(batch_size, target_gridsize)
             mask = mask.unsqueeze(1)
             x = x[mask.expand(-1,self.in_channels,-1)].view(batch_size, self.in_channels, target_gridsize)
             epsilon = epsilon[mask.expand(-1,self.in_channels,-1)].view(batch_size, self.in_channels, target_gridsize)
 
-
             # epsilon = self.base_dist.sample_like(x,sampling_positions=new_positions)
 
+            # Apply mask to context
             if self.always_match_x_theta:
                 #always match x and theta, so always interpolate onto the same grid when training
-                new_ctx_positions = new_positions
+                #new_ctx_positions = new_positions
+                new_ctx_positions = selected_positions
                 ctx = ctx[mask.expand(-1,self.ctx_in_channels,-1)].view(batch_size, self.ctx_in_channels, target_gridsize)
             else:
-                n_ctx_points = old_ctx_positions.shape[1]
 
+                n_ctx_points = old_ctx_positions.shape[1]
+                
                 position_jitter = torch.randn_like(old_ctx_positions, device=old_ctx_positions.device, dtype=old_ctx_positions.dtype) * self.training_point_jitter
                 new_ctx_positions = old_ctx_positions + position_jitter
+                
                 mask = torch.zeros((batch_size, n_ctx_points), dtype=torch.bool, device=old_ctx_positions.device)
-                ctx_target_gridsize = min(self.target_gridsize, n_ctx_points)
+                n_ctx_unmasked_points = int(self.target_gridsize * n_ctx_points)
+                ctx_target_gridsize = min(n_ctx_unmasked_points, n_ctx_points)
+                #ctx_target_gridsize = min(self.target_gridsize, n_ctx_points)
+                
                 indices = torch.rand(batch_size, n_ctx_points, device=old_ctx_positions.device).argsort(dim=-1)[:, :ctx_target_gridsize]
                 mask.scatter_(1, indices, True)
+                
                 # Apply the mask to select new positions
-                new_ctx_positions = old_ctx_positions[mask].view(batch_size, ctx_target_gridsize)
+                #new_ctx_positions = old_ctx_positions[mask].view(batch_size, ctx_target_gridsize)
+                selected_ctx_positions = new_ctx_positions[mask].view(batch_size, ctx_target_gridsize)
                 mask = mask.unsqueeze(1).expand(-1, self.ctx_in_channels, -1)
                 ctx = ctx[mask].view(batch_size, self.ctx_in_channels, ctx_target_gridsize)
-
-
         
         x_prime = (1 - t_) * x + (t_ + self.noise_scale) * epsilon
         vector_field = epsilon - x
 
-        # if x_finite is none, we can ignore it in the loss and in the prediction.
+
+        # If x_finite is none, we can ignore it in the loss and in the prediction.
         if x_finite is None:
-            pred = self.forward(x_prime, ctx, t, None, point_positions=new_positions,ctx_point_positions=new_ctx_positions)
+            #pred = self.forward(x_prime, ctx, t, None, point_positions=new_positions, ctx_point_positions=new_ctx_positions)
+            pred = self.forward(x_prime, ctx, t, None, point_positions=selected_positions, ctx_point_positions=selected_ctx_positions)
             # compute the mean squared error between the vector fields
             mse = torch.mean(
                 (pred - vector_field) ** 2, dim=(0,1)
             )
-        #Otherwise, we use it to predict the continuous x and vice versa, and then average
-        #their respective losses for the final loss.
+        # Otherwise, we use it to predict the continuous x and vice versa, and then average
+        # their respective losses for the final loss.
         else:
             finite_epsilon = torch.randn_like(x_finite, device=x_finite.device, dtype=x_finite.dtype)
             x_finite_prime = (1 - tf) * x_finite + (tf + self.noise_scale) * finite_epsilon
             finite_vector_field = finite_epsilon - x_finite
-            x_pred, x_finite_pred = self.forward(x_prime, ctx, t, x_finite_prime, point_positions=new_positions,ctx_point_positions=new_ctx_positions)
+            x_pred, x_finite_pred = self.forward(x_prime, ctx, t, x_finite_prime, point_positions=new_positions, ctx_point_positions=new_ctx_positions)
             
             # Calculate the continuous and finite MSE separately, otherwise x_finite mse not
             # equally weighted
@@ -580,7 +633,7 @@ class FNOPE_1D(nn.Module):
             finite_mse = torch.mean(
                 (x_finite_pred - finite_vector_field) ** 2, dim=1
             )
-            mse = x_mse+finite_mse
+            mse = x_mse + finite_mse
             
         return mse.mean()
     
@@ -598,24 +651,25 @@ class FNOPE_1D(nn.Module):
         tf = t[..., None] #different shape broadcasting for x_finite
         t_ = t[..., None,None]
 
-        x = self.x_standardizing_net.standardize(x,point_positions=None)
-        ctx = self.ctx_standardizing_net.standardize(ctx,point_positions=None)
+        x = self.x_standardizing_net.standardize(x, point_positions=None)
+        ctx = self.ctx_standardizing_net.standardize(ctx, point_positions=None)
+        
         if self.x_finite_standardizing_net is not None and x_finite is not None:
             x_finite = self.x_finite_standardizing_net.standardize(x_finite)
 
         # Currently, the shapes are:
-        #x (batch_size, in_channels, n_points)
-        #ctx (batch_size, ctx_in_channels, n_points)
+        #x (batch_size, in_channels, nx_points)
+        #ctx (batch_size, ctx_in_channels, nctx_points)
         #x_finite (batch_size, finite_dim)
 
         epsilon_positions = torch.linspace(0, 1, x.shape[-1], device=x.device, dtype=x.dtype)
-        epsilon = self.base_dist.sample_like(x,sampling_positions=epsilon_positions).view(*x.shape)
+        epsilon = self.base_dist.sample_like(x, sampling_positions=epsilon_positions).view(*x.shape)
         x_prime = (1 - t_) * x + (t_ + self.noise_scale) * epsilon
         vector_field = epsilon - x
 
         # if x_finite is none, we can ignore it in the loss and in the prediction.
         if x_finite is None:
-            pred = self.forward(x_prime, ctx, t, None, point_positions=None,ctx_point_positions=None)
+            pred = self.forward(x_prime, ctx, t, None, point_positions=None, ctx_point_positions=None)
             # compute the mean squared error between the vector fields
             mse = torch.mean(
                 (pred - vector_field) ** 2, dim=(0,1)
@@ -679,7 +733,7 @@ class FNOPE_1D(nn.Module):
                 "However, ctx simulation positions were still passed. The ctx simulation positions will"\
                 "be assumed to be the same as `simulation_positions`.")
                 ctx_simulation_positions = simulation_positions
-            return self._vft_loss(x, ctx, x_finite, simulation_positions=simulation_positions,ctx_simulation_positions = ctx_simulation_positions, **kwargs)
+            return self._vft_loss(x, ctx, x_finite, simulation_positions=simulation_positions, ctx_simulation_positions=ctx_simulation_positions, **kwargs)
     
 
     def _wrap_state(self, x:Tensor, x_finite:Tensor):
@@ -725,24 +779,28 @@ class FNOPE_1D(nn.Module):
             ctx_point_positions = None
         elif not self.always_equispaced and ctx_point_positions is None:
             ctx_point_positions = point_positions
-        x = self.x_standardizing_net.standardize(x,point_positions=point_positions)
-        ctx = self.ctx_standardizing_net.standardize(ctx,point_positions=ctx_point_positions)
+            
+        x = self.x_standardizing_net.standardize(x, point_positions=point_positions)
+        ctx = self.ctx_standardizing_net.standardize(ctx, point_positions=ctx_point_positions)
         if self.x_finite_standardizing_net is not None and x_finite is not None:
             x_finite = self.x_finite_standardizing_net.standardize(x_finite)
+        
         if x_finite is not None:
             state = self._wrap_state(x,x_finite)
         else:
             state = x
-        log_probs = self.flow(ctx=ctx,point_positions=point_positions,ctx_point_positions=ctx_point_positions,**kwargs).log_prob(state)
+        
+        log_probs = self.flow(ctx=ctx, point_positions=point_positions, ctx_point_positions=ctx_point_positions, **kwargs).log_prob(state)
+        
         return log_probs
 
 
     @torch.no_grad()
     def sample(self,
             num_samples: int,
-            ctx:Tensor,
-            point_positions:Optional[Tensor]=None,
-            ctx_point_positions:Optional[Tensor]=None,
+            ctx: Tensor,
+            point_positions: Optional[Tensor] = None,
+            ctx_point_positions: Optional[Tensor] = None,
             **kwargs):
         """
         Samples from the conditional flow matching model, with batch_dims = sample_shape.
@@ -759,13 +817,12 @@ class FNOPE_1D(nn.Module):
         assert ctx.ndim == 2, f"ctx must be 2D tensor of shape (ctx_in_channels, nctx_points). Got {ctx.ndim}D tensor."
         ctx = ctx.unsqueeze(0)
         ctx = ctx.expand(num_samples, -1, -1)
-
                 
         if self.always_equispaced and (point_positions is not None or ctx_point_positions is not None):
             warn("The model was defined with `always_equispaced = True." \
                 "However, point positions or ctx_point_positions were still passed." \
                 "The point positions will be ignored.")
-            point_positions = None
+            #point_positions = None
             ctx_point_positions = None
         elif (not self.always_equispaced):
             if point_positions is None:
@@ -773,25 +830,28 @@ class FNOPE_1D(nn.Module):
                 point_positions = torch.linspace(0, 1, self.nx_points, device=ctx.device, dtype=ctx.dtype)
             if ctx_point_positions is None:
                 ctx_point_positions = point_positions
-        ctx = self.ctx_standardizing_net.standardize(ctx,point_positions=ctx_point_positions)
-        samples = self.flow(ctx=ctx,point_positions=point_positions,ctx_point_positions=ctx_point_positions,**kwargs).sample((num_samples,))
+
+        ctx = self.ctx_standardizing_net.standardize(ctx, point_positions=ctx_point_positions)
+        
+        samples = self.flow(ctx=ctx, point_positions=point_positions, ctx_point_positions=ctx_point_positions, **kwargs).sample((num_samples,))
+        
         if self.x_finite_dim is not None:
             samples, x_finite = self._unwrap_state(samples)
-            samples = self.x_standardizing_net.unstandardize(samples,point_positions=point_positions)
+            samples = self.x_standardizing_net.unstandardize(samples, point_positions=point_positions)
             if self.x_finite_standardizing_net is not None:
                 x_finite = self.x_finite_standardizing_net.unstandardize(x_finite)
             return samples, x_finite
         else:
-            samples = self.x_standardizing_net.unstandardize(samples,point_positions=point_positions)
+            samples = self.x_standardizing_net.unstandardize(samples, point_positions=point_positions)
             return samples
 
     @torch.no_grad()
     def sample_and_log_prob(
         self,
-        sample_shape:Union[torch.Size,Tuple[int]],
-        ctx:Tensor,
-        point_positions=Optional[Tensor],
-        ctx_point_positions=Optional[Tensor],
+        sample_shape: Union[torch.Size, Tuple[int]],
+        ctx: Tensor,
+        point_positions = Optional[Tensor],
+        ctx_point_positions = Optional[Tensor],
         **kwargs
     ):
         # samples, log_probs = self.flow(ctx, point_positions=point_positions,ctx_point_positions=ctx_point_positions,**kwargs).rsample_and_log_prob(sample_shape)
@@ -800,12 +860,12 @@ class FNOPE_1D(nn.Module):
 
 
     def flow(self,
-            ctx:Tensor,
-            point_positions:Optional[Tensor]=None,
-            ctx_point_positions:Optional[Tensor]=None,
-            atol:float=1e-2,
-            rtol:float=1e-2,
-            exact:bool=False):
+            ctx: Tensor,
+            point_positions: Optional[Tensor] = None,
+            ctx_point_positions: Optional[Tensor] = None,
+            atol: float = 1e-2,
+            rtol: float = 1e-2,
+            exact: bool = False):
         """
         Construct a zuko Continuous Normalizing Flow with the velocity estimator.
         This is used for sampling and log probability calculations.
@@ -818,7 +878,7 @@ class FNOPE_1D(nn.Module):
         if self.x_finite_dim is None:
             transform = zuko.transforms.ComposedTransform(
                 FreeFormJacobianTransform(
-                    f=lambda t, x: self.forward(x, ctx, t, point_positions=point_positions,ctx_point_positions= ctx_point_positions),
+                    f=lambda t, x: self.forward(x, ctx, t, point_positions=point_positions, ctx_point_positions=ctx_point_positions),
                     t0=ctx.new_tensor(0.0),
                     t1=ctx.new_tensor(1.0),
                     phi=(ctx,),
@@ -828,7 +888,7 @@ class FNOPE_1D(nn.Module):
                 ),
             )
 
-            base_distribution = self.base_dist.get_pytorch_distribution(sampling_positions=point_positions,device=ctx.device)
+            base_distribution = self.base_dist.get_pytorch_distribution(sampling_positions=point_positions, device=ctx.device)
 
             return NormalizingFlow(
                 transform=transform,
@@ -840,17 +900,17 @@ class FNOPE_1D(nn.Module):
             # the continuous and finite parameters separately.
             #Need to wrap the function to take in the combination of the functional and finite inputs
 
-            def combined_velocity(state, ctx, t,point_positions, ctx_point_positions):
+            def combined_velocity(state, ctx, t, point_positions, ctx_point_positions):
                 # unwrap combined state, pass through forward, wrap back for zuko.
 
                 x, x_finite = self._unwrap_state(state) 
-                vel_x, vel_x_finite =  self.forward(x, ctx, t, x_finite, point_positions=point_positions,ctx_point_positions=ctx_point_positions)
+                vel_x, vel_x_finite =  self.forward(x, ctx, t, x_finite, point_positions=point_positions, ctx_point_positions=ctx_point_positions)
 
                 vel_state = self._wrap_state(vel_x, vel_x_finite)
                 return vel_state
             transform = zuko.transforms.ComposedTransform(
                 FreeFormJacobianTransform(
-                    f=lambda t, state: combined_velocity(state, ctx, t, point_positions= point_positions,ctx_point_positions=ctx_point_positions),
+                    f=lambda t, state: combined_velocity(state, ctx, t, point_positions= point_positions, ctx_point_positions=ctx_point_positions),
                     t0=ctx.new_tensor(0.0),
                     t1=ctx.new_tensor(1.0),
                     phi=(ctx,),
@@ -864,7 +924,7 @@ class FNOPE_1D(nn.Module):
             # The noise distribution at T=1 is whatever we define for `base_dist`, and independently sample from the unit Gaussian
             # for x_finite. `zuko.distributions.Joint` combines the two distributions independently and does some shape handling for us.
             cont_dist = self.base_dist.get_pytorch_distribution(sampling_positions=point_positions,device=ctx.device)
-            finite_dist = DiagNormal(loc = torch.zeros(self.x_finite_dim,device=ctx.device), scale = torch.ones(self.x_finite_dim,device=ctx.device))
+            finite_dist = DiagNormal(loc = torch.zeros(self.x_finite_dim,device=ctx.device), scale = torch.ones(self.x_finite_dim, device=ctx.device))
 
             base_distribution = Joint(cont_dist,finite_dist)
             return NormalizingFlow(

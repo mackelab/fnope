@@ -36,7 +36,7 @@ class FrequencyThresholdedGaussianProcess:
         self.grid = torch.linspace(0,1,self.width)
         self.total_power = self.calculate_total_power()
         self.mean = torch.zeros(self.width)
-        self.covar = (1/(2*self.total_power))*self.kernel(self.grid.view(-1,1),self.grid.view(1,-1))  + 1e-5*torch.eye(self.width)
+        self.covar = (1/(2*self.total_power))*self.kernel(self.grid.view(-1,1),self.grid.view(1,-1))  + 1e-4*torch.eye(self.width)
 
         # Define the base distribution
         self.base_dist = distributions.MultivariateNormal(self.mean,self.covar)
@@ -73,7 +73,7 @@ class FrequencyThresholdedGaussianProcess:
         # Match the device of the base distribution to the device of the input
         self.base_dist = distributions.MultivariateNormal(self.mean.to(device),self.covar.to(device))
     
-    def sample_like(self, x:Tensor, sampling_positions:Optional[Tensor] = None):
+    def sample_like(self, x: Tensor, sampling_positions: Optional[Tensor] = None):
         """
         Sample a batch of samples from the GP of the same shape as x.
         
@@ -86,50 +86,64 @@ class FrequencyThresholdedGaussianProcess:
         batch_size = x.shape[0]
 
         if sampling_positions is None:
-            base_dist = distributions.MultivariateNormal(self.mean.to(x.device),self.covar.to(x.device))
-            return self.base_dist.sample((batch_size,self.x_channels))
+            
+            base_dist = distributions.MultivariateNormal(self.mean.to(x.device), self.covar.to(x.device))
+            
+            return self.base_dist.sample((batch_size, self.x_channels))
+            
         elif isinstance(sampling_positions, torch.Tensor):
+            
             sampling_positions = sampling_positions.to(x.device)
-            if sampling_positions.ndim == 1: #got (n_points,) so no batch or domain dims
+            
+            if sampling_positions.ndim == 1: # got (n_points,) so no batch or domain dims
                 sampling_positions = sampling_positions.unsqueeze(1)
             
             if sampling_positions.ndim == 2: 
+                
                 if sampling_positions.shape[1] != 1:
                     #This means we got (batch_size,n_points)
+                   
                     sampling_positions = sampling_positions.unsqueeze(2) #(batch_size,n_points,1)
+               
                 else:
                     points_width = sampling_positions.shape[0]
                     mean = torch.zeros(points_width).to(x.device)
-                    covar = self.kernel(sampling_positions.view(-1,1),sampling_positions.view(1,-1))/(2*self.total_power)  + 1e-5*torch.eye(points_width).to(x.device)
+                    covar = self.kernel(sampling_positions.view(-1,1), sampling_positions.view(1,-1))/(2*self.total_power)  + 1e-4*torch.eye(points_width).to(x.device) 
                     base_dist = distributions.MultivariateNormal(mean,covar)
-                    return base_dist.sample((batch_size,self.x_channels))
+                    
+                    return base_dist.sample((batch_size, self.x_channels))
 
             if sampling_positions.ndim==3: #got (batch_size,n_points,domain_dim)
                 assert sampling_positions.shape[2] == 1 and sampling_positions.shape[0] == batch_size, "sampling_positions must have shape (batch_size,n_points,domain_dim) or (n_points,domain_dim)"
                 points_width = sampling_positions.shape[1]
                 mean = torch.zeros(batch_size,points_width).to(x.device)
-                covar = self.kernel(sampling_positions.view(batch_size,points_width,1),sampling_positions.view(batch_size,1,points_width))/(2*self.total_power)  + 1e-5*torch.eye(points_width).unsqueeze(0).expand(batch_size,-1,-1).to(x.device)
+                covar = self.kernel(sampling_positions.view(batch_size,points_width,1),sampling_positions.view(batch_size,1,points_width))/(2*self.total_power)  + 1e-4*torch.eye(points_width).unsqueeze(0).expand(batch_size,-1,-1).to(x.device)
                 base_dist = distributions.MultivariateNormal(mean,covar)
                 samples = base_dist.sample((self.x_channels,)).view(batch_size,self.x_channels,points_width)
                 return samples
         else:
             raise ValueError("sampling_positions must be a tensor of shape (n_points,domain_dim) or None")
     
-    def get_pytorch_distribution(self,device="cpu",sampling_positions=None):
+    def get_pytorch_distribution(self, device="cpu", sampling_positions=None):
         # Get the pytorch distribution for the Gaussian process, useful to pass onto zuko flows.
 
         if sampling_positions is None:
-            dist = Independent(MVN(self.mean.unsqueeze(0).to(device),self.covar.unsqueeze(0).to(device)),1)
+            
+            dist = Independent(MVN(self.mean.unsqueeze(0).to(device), self.covar.unsqueeze(0).to(device)),1)
+        
         elif isinstance(sampling_positions, torch.Tensor):
-            assert sampling_positions.ndim == 2 or sampling_positions.ndim ==1, "sampling_positions must have shape (domain_dim,n_points)"
+            
+            assert sampling_positions.ndim == 2 or sampling_positions.ndim ==1, "sampling_positions must have shape (domain_dim, n_points)"
             if sampling_positions.ndim == 1:
                 sampling_positions = sampling_positions.unsqueeze(1)
+                
             mean = torch.zeros(sampling_positions.shape[0]).to(sampling_positions.device)
-            covar = (1/(2*self.total_power))*self.kernel(sampling_positions.view(-1,1),sampling_positions.view(1,-1))  + 1e-5*torch.eye(sampling_positions.shape[0]).to(sampling_positions.device)
-            dist = Independent(MVN(mean.unsqueeze(0).to(device),covar.unsqueeze(0).to(device)),1)
+            covar = (1/(2*self.total_power))*self.kernel(sampling_positions.view(-1,1),sampling_positions.view(1,-1)) + 1e-4*torch.eye(sampling_positions.shape[0]).to(sampling_positions.device)
+            dist = Independent(MVN(mean.unsqueeze(0).to(device), covar.unsqueeze(0).to(device)),1)
 
         else:
-            raise ValueError("sampling_positions must be a tensor of shape (domain_dim,n_points) or None")
+            raise ValueError("sampling_positions must be a tensor of shape (domain_dim, n_points) or None")
+            
         return dist
 
 
@@ -356,28 +370,24 @@ class WhiteNoise:
     def __init__(self, x_channels, width, default_2d = False, **kwargs):
 
         self.x_channels = x_channels
-        self.width = width
-        if default_2d is True:
-            self.mean = torch.zeros(width, width)
-            self.std = torch.ones(width, width)
-        else:
-            self.mean = torch.zeros(width)
-            self.std = torch.ones(width)
+        self.default_2d = default_2d
+        #self.width = width
+        
+        #if default_2d is True:
+            #self.mean = torch.zeros(width, width)
+            #self.std = torch.ones(width, width)
+       # else:
+            #self.mean = torch.zeros(width)
+            #self.std = torch.ones(width)
+            
         self.base_dist = Normal(0.0, 1.0)  # Standard normal
-        self.map_lp = self.base_dist.log_prob(self.mean)
+        #self.map_lp = self.base_dist.log_prob(self.mean)
     
 
     def sample_like(self, x, sampling_positions = None):
         
-        batch_size = x.shape[0]
-        n_channels = x.shape[1]
-
-        if x.ndim == 3:
-            n_points = x.shape[-1]
-        elif x.ndim == 4: 
-            n_points = x.shape[-2] * x.shape[-1]
-        else:
-            raise ValueError("x must be three- or four-dimensional.")
+        #batch_size = x.shape[0]
+        #n_channels = x.shape[1]
         
         mean_tensor = torch.zeros_like(x).to(x.device)
         std_tensor = torch.ones_like(x).to(x.device)
@@ -386,9 +396,16 @@ class WhiteNoise:
     
     def get_pytorch_distribution(self, sampling_positions = None, device = "cpu"):
 
+        # ATM ONLY IMPLEMENTED FOR 1D
+        width = sampling_positions.shape[0]
+        
+        mean_samples = torch.zeros(width)
+        sd_samples = torch.ones(width)
+        
         # Get the pytorch distribution for the white noise, useful to pass to zuko flow.
-        reinterpreted_batch_dim = len(self.mean.shape)+1
-        dist = Independent(Normal(self.mean.unsqueeze(0).to(device), self.std.unsqueeze(0).to(device)), reinterpreted_batch_ndims=reinterpreted_batch_dim)
+        reinterpreted_batch_dim = len(mean_samples.shape) + 1
+        
+        dist = Independent(Normal(mean_samples.unsqueeze(0).to(device), sd_samples.unsqueeze(0).to(device)), reinterpreted_batch_ndims=reinterpreted_batch_dim)
 
         return dist
 
