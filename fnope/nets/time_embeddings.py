@@ -24,7 +24,8 @@ class TimestepEmbedding(nn.Module):
         temb = self.freqs * t[..., None]
         temb = torch.cat((temb.cos(), temb.sin()), dim=-1)
         temb = self.mlp(temb)
-        return temb
+        return temb # (batch, output_dim)
+        
     
 
 

@@ -10,10 +10,10 @@ class FilterStandardizing(nn.Module):
     It is calculated directly from the training data. It then applies it per batch.
     """
     def __init__(self,
-                 x:Tensor,
-                 point_positions:Optional[Tensor],
-                 num_channels:int,
-                 modes:int, 
+                 x: Tensor,
+                 simulation_grid: Optional[Tensor], 
+                 num_channels: int,
+                 modes: int, 
                  cutoff=False, 
                  eps=1e-6,
                  **kwargs
@@ -23,14 +23,14 @@ class FilterStandardizing(nn.Module):
         self.num_channels = num_channels
         self.cutoff = cutoff
         self.eps = eps
-        self.n_modes = modes
+        self.modes = modes
 
 
-        channelwise_mean,channelwise_power = self.calculate_channelwise_power(x,point_positions)
+        channelwise_mean, channelwise_power = self.calculate_channelwise_power(x=x, point_positions=simulation_grid)
         self.register_buffer('channelwise_mean', channelwise_mean)
         self.register_buffer('channelwise_power', channelwise_power)
 
-    def generalized_filter_matrix(self,batchsize:int,point_positions: Optional[Tensor], height:int) -> torch.Tensor:
+    def generalized_filter_matrix(self, batchsize:int, point_positions: Optional[Tensor], height:int) -> torch.Tensor:
         """
         Constructs a low-pass filter matrix for non-equally spaced grid points.
         """
@@ -47,10 +47,10 @@ class FilterStandardizing(nn.Module):
                 point_positions = point_positions.expand(batchsize, -1)
 
         deltas = torch.diff(point_positions, prepend=point_positions[:,:1],)
-        local_bandwidths = (torch.roll(deltas, shifts=-1,dims=(-1,)) + deltas) / 2  # Local avg spacing
+        local_bandwidths = (torch.roll(deltas, shifts=-1, dims=(-1,)) + deltas) / 2  # Local avg spacing
 
         # Define per-point bandwidths
-        bandwidths = self.n_modes * local_bandwidths / height
+        bandwidths = self.modes * local_bandwidths / height
 
         # Construct adaptive Gaussian weight matrix
         H = torch.exp(-((point_positions.unsqueeze(2) - point_positions.unsqueeze(1)) ** 2) / (2 * bandwidths[:,:,None] ** 2))
@@ -61,8 +61,8 @@ class FilterStandardizing(nn.Module):
         return H
 
     def standardize_1d(self,
-                    x:torch.Tensor,
-                    point_positions:Optional[Tensor],
+                    x: torch.Tensor,
+                    point_positions: Optional[Tensor],
                     ):
         """
         Standardizes the input tensor per channel.
@@ -73,6 +73,12 @@ class FilterStandardizing(nn.Module):
         point_positions (torch.Tensor): Tensor of shape (batchsize, height) or (height) representing the positions of the points.
         """
         batchsize, channels, height = x.shape
+
+        # ADDED HERE TO DEAL WITH VARYING POINT POSITIONS DURING TRAINING? 
+        #channelwise_mean, channelwise_power = self.calculate_channelwise_power(x, point_positions)
+        #channelwise_mean = channelwise_mean.view(1, self.num_channels, 1)
+        #channelwise_power = channelwise_power.view(1, self.num_channels, 1)
+        
         channelwise_mean = self.channelwise_mean.view(1, self.num_channels, 1)
         channelwise_power = self.channelwise_power.view(1, self.num_channels, 1)
         x = x - channelwise_mean
@@ -80,13 +86,14 @@ class FilterStandardizing(nn.Module):
             self._H = self.generalized_filter_matrix(batchsize, point_positions, height)
 
             x = torch.einsum('ijk,ikl->ijl', x, self._H)
-        out = x/ channelwise_power
+        
+        out = x / channelwise_power
 
         return out
     
     def unstandardize_1d(self,
-                        x:torch.Tensor,
-                        point_positions:Optional[Tensor]):
+                        x: torch.Tensor,
+                        point_positions: Optional[Tensor]):
         """
         Unstandardizes the input tensor per channel.
 
@@ -96,8 +103,15 @@ class FilterStandardizing(nn.Module):
                                         This is ignored, but included in the functional call for consistency.
         """
         batchsize, channels, height = x.shape
+
+        # ADDED HERE TO DEAL WITH VARYING POINT POSITIONS DURING TRAINING? 
+        #channelwise_mean, channelwise_power = self.calculate_channelwise_power(x, point_positions)
+        #channelwise_mean = channelwise_mean.view(1, self.num_channels, 1)
+        #channelwise_power = channelwise_power.view(1, self.num_channels, 1)
+        
         channelwise_mean = self.channelwise_mean.view(1, self.num_channels, 1)
         channelwise_power = self.channelwise_power.view(1, self.num_channels, 1)
+        
         out = x * channelwise_power
         out = out + channelwise_mean
 
@@ -106,7 +120,7 @@ class FilterStandardizing(nn.Module):
 
     def calculate_channelwise_power(self,
                                     x: torch.Tensor,
-                                    point_positions:Optional[Tensor]):
+                                    point_positions: Optional[Tensor]):
         """
         Calculates the channelwise mean and power of the input tensor.
         Args:
@@ -114,11 +128,14 @@ class FilterStandardizing(nn.Module):
         point_positions (torch.Tensor): Tensor of shape (batchsize, height) or (height) representing the positions of the points.
         """
 
+        # MAYBE ALSO FURTHER ADAPT BY INTRODUCING SOME THRESHOLDING FOR IGNORING STRONG PEAKS? 
+
         channelwise_mean = torch.mean(x, dim=(0, 2), keepdim=True)
         variance = torch.var(x, dim=(2,), keepdim=True)
         avg_variance = torch.mean(variance, dim=(0,), keepdim=True)
         avg_sd = torch.sqrt(avg_variance+self.eps)
-        return channelwise_mean,avg_sd
+        
+        return channelwise_mean, avg_sd
      
     def standardize(self, x: torch.Tensor, point_positions: Optional[Tensor]):
         return self.standardize_1d(x, point_positions)
@@ -126,14 +143,12 @@ class FilterStandardizing(nn.Module):
     def unstandardize(self, x: torch.Tensor, point_positions: Optional[Tensor]):
         return self.unstandardize_1d(x, point_positions)
 
-    def forward(self, x: torch.Tensor,point_positions:Optional[Tensor]):
+    def forward(self, x: torch.Tensor, point_positions:Optional[Tensor]):
         dim = x.dim()
         if dim == 3:
             return self.standardize(x,point_positions)
         else:
             raise NotImplementedError
-        
-
 
         
 class FiniteStandardizing(nn.Module):
